@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wi-Fi RSSI Ranging</title>
+<style>
+  :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #101923; color: #edf5ff; }
+  body { margin: 0; }
+  main { max-width: 52rem; margin: 4rem auto; padding: 0 1rem; }
+  h1 { margin-bottom: .5rem; }
+  p { color: #b5c7d9; }
+  form, section { padding: 1.25rem; background: #192837; border-radius: 1rem; margin: 1rem 0; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: 1rem; }
+  label { display: grid; gap: .5rem; }
+  select, button { font: inherit; padding: .65rem; border-radius: .5rem; }
+  select { width: 100%; background: #101923; color: inherit; border: 1px solid #64819a; }
+  button { margin-top: 1rem; border: 0; background: #82e4cf; color: #10251f; font-weight: 700; }
+  button:disabled { opacity: .55; }
+  h2 { font-size: 1rem; margin-top: 0; color: #9cd9ff; }
+  .name { font-weight: 700; overflow-wrap: anywhere; }
+  .distance { font-size: 1.6rem; margin-top: .6rem; }
+  #message { margin-left: .7rem; }
+</style>
+<main>
+  <h1>Wi-Fi RSSI Ranging</h1>
+  <p id="status" role="status">Waiting for the laptop's first scan…</p>
+  <form id="selection">
+    <div class="grid">
+      <label>Access point 1<select id="ap1" disabled></select></label>
+      <label>Access point 2<select id="ap2" disabled></select></label>
+    </div>
+    <button id="apply" disabled>Apply selection</button><span id="message" role="status"></span>
+  </form>
+  <div class="grid" id="readings"></div>
+</main>
+<script>
+  const fields = [document.querySelector('#ap1'), document.querySelector('#ap2')];
+  const form = document.querySelector('#selection');
+  const apply = document.querySelector('#apply');
+  const message = document.querySelector('#message');
+  const status = document.querySelector('#status');
+  const readings = document.querySelector('#readings');
+  let dirty = false;
+  let saving = false;
+  let connected = false;
+  let optionsKey = '';
+
+  function updateButton() {
+    const [first, second] = fields.map(field => field.value);
+    apply.disabled = !connected || !dirty || saving || !first || !second || first === second;
+  }
+
+  function render(data) {
+    const names = new Map(data.available.map(point => [point.bssid, point.ssid]));
+    const choices = new Map([...names].sort((a, b) => a[1].localeCompare(b[1]) || a[0].localeCompare(b[0])));
+    for (const point of data.selected) {
+      if (!choices.has(point.bssid)) choices.set(point.bssid, `${point.ssid} (out of view)`);
+    }
+    const key = JSON.stringify([...choices]);
+    const drafts = fields.map(field => field.value);
+    fields.forEach((field, index) => {
+      if (optionsKey !== key) {
+        field.replaceChildren(new Option('Choose an access point', ''), ...[...choices].map(
+          ([id, name]) => new Option(`${name} · ${id}`, id)));
+      }
+      const wanted = dirty ? drafts[index] : data.selected[index]?.bssid;
+      const displayed = choices.has(wanted) ? wanted : '';
+      if (field.value !== displayed) field.value = displayed;
+      field.disabled = saving || choices.size === 0;
+    });
+    optionsKey = key;
+    updateButton();
+
+    const summary = data.error || (data.scanned_at_ms === null ? 'Waiting for the first scan…' :
+      `${data.available.length} APs in view · Last scan ${new Date(data.scanned_at_ms).toLocaleTimeString()}`);
+    status.textContent = data.demo ? `Demo mode · ${summary}` : summary;
+    readings.replaceChildren(...[0, 1].map(index => {
+      const point = data.selected[index];
+      const card = document.createElement('section');
+      const title = document.createElement('h2');
+      const name = document.createElement('div');
+      const details = document.createElement('div');
+      const distance = document.createElement('div');
+      title.textContent = `Laptop → AP ${index + 1}`;
+      name.className = 'name';
+      name.textContent = point?.ssid ?? 'No selection';
+      details.textContent = point ? `${point.bssid} · ${point.rssi_dbm === null ? 'RSSI unavailable' : `${point.rssi_dbm} dBm`}` : '';
+      distance.className = 'distance';
+      distance.textContent = point?.distance_m == null ? '—' :
+        `≈ ${point.distance_m < .01 ? '<0.01' : point.distance_m.toFixed(2)} m`;
+      card.append(title, name, details, distance);
+      return card;
+    }));
+  }
+
+  fields.forEach(field => field.addEventListener('change', () => {
+    dirty = true;
+    message.textContent = fields[0].value && fields[0].value === fields[1].value ?
+      'Choose two different access points.' : '';
+    updateButton();
+  }));
+
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (apply.disabled) return;
+    saving = true;
+    fields.forEach(field => field.disabled = true);
+    updateButton();
+    try {
+      const response = await fetch('/api/selection', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(fields.map(field => field.value))
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error);
+      dirty = false;
+      render(data);
+      message.textContent = 'Selection applied.';
+    } catch (error) {
+      message.textContent = error.message;
+    } finally {
+      saving = false;
+      fields.forEach(field => field.disabled = field.options.length <= 1);
+      updateButton();
+    }
+  });
+
+  async function refresh() {
+    try {
+      if (saving) return;
+      const response = await fetch('/api/inventory');
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      connected = true;
+      if (!saving) render(data);
+    } catch {
+      connected = false;
+      readings.replaceChildren();
+      status.textContent = 'Laptop server disconnected. Retrying…';
+      updateButton();
+    } finally {
+      setTimeout(refresh, 1000);
+    }
+  }
+  refresh();
+</script>
+</html>

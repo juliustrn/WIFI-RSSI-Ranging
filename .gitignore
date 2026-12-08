@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+android/.gradle/
+android/.kotlin/
+android/.idea/
+android/local.properties
+android/**/build/
