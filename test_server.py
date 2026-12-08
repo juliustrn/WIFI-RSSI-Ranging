@@ -1,6 +1,7 @@
 import json
 import threading
 import unittest
+from unittest.mock import patch
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 
@@ -42,10 +43,37 @@ class RangingTests(unittest.TestCase):
         self.state.record_error("Wi-Fi turned off")
         snapshot = self.state.snapshot(include_inventory=True)
         self.assertEqual(snapshot["error"], "Wi-Fi turned off")
-        self.assertEqual(snapshot["available"], [])
+        self.assertEqual(len(snapshot["available"]), 2)
+        self.assertTrue(all(point["rssi_dbm"] is None for point in snapshot["available"]))
         self.assertTrue(all(point["rssi_dbm"] is None for point in snapshot["selected"]))
         self.state.record_scan([FIRST, SECOND])
         self.assertIsNone(self.state.snapshot()["error"])
+
+    def test_empty_scan_keeps_alternative_selectable_until_recent_list_expires(self):
+        with patch("server.time.monotonic", return_value=100) as clock:
+            self.state.record_scan([FIRST, SECOND, THIRD])
+            clock.return_value = 105
+            self.state.record_scan([])
+            self.assertEqual(len(self.state.snapshot(include_inventory=True)["available"]), 3)
+            self.state.select(THIRD.bssid, SECOND.bssid)
+            point = self.state.snapshot()["selected"][0]
+            self.assertEqual(point["bssid"], THIRD.bssid)
+            self.assertIsNone(point["distance_m"])
+            clock.return_value = 161
+            self.assertEqual(self.state.snapshot(include_inventory=True)["available"], [])
+            self.assertEqual(self.state.snapshot()["selected"][0]["bssid"], THIRD.bssid)
+            with self.assertRaises(ValueError):
+                self.state.select(FIRST.bssid, SECOND.bssid)
+
+    def test_ap_with_expired_measurement_is_selectable_without_fake_distance(self):
+        expired = AccessPoint(THIRD.ssid, THIRD.bssid, None)
+        self.state.record_scan([FIRST, expired, SECOND])
+        self.state.select(FIRST.bssid, THIRD.bssid)
+        point = self.state.snapshot()["selected"][1]
+        self.assertIsNone(point["rssi_dbm"])
+        self.assertIsNone(point["distance_m"])
+        self.state.record_scan([FIRST, THIRD])
+        self.assertEqual(self.state.snapshot()["selected"][1]["rssi_dbm"], THIRD.rssi_dbm)
 
     def test_http_live_reselection_and_invalid_requests(self):
         self.state.record_scan([FIRST, SECOND, THIRD])

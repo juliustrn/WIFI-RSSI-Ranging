@@ -51,10 +51,11 @@
   }
 
   function render(data) {
-    const names = new Map(data.available.map(point => [point.bssid, point.ssid]));
+    const names = new Map(data.available.map(point => [point.bssid,
+      point.rssi_dbm === null ? `${point.ssid} (waiting for RSSI)` : point.ssid]));
     const choices = new Map([...names].sort((a, b) => a[1].localeCompare(b[1]) || a[0].localeCompare(b[0])));
     for (const point of data.selected) {
-      if (!choices.has(point.bssid)) choices.set(point.bssid, `${point.ssid} (out of view)`);
+      if (!choices.has(point.bssid)) choices.set(point.bssid, `${point.ssid} (no recent signal)`);
     }
     const key = JSON.stringify([...choices]);
     const drafts = fields.map(field => field.value);
@@ -71,8 +72,10 @@
     optionsKey = key;
     updateButton();
 
-    const summary = data.error || (data.scanned_at_ms === null ? 'Waiting for the first scan…' :
-      `${data.available.length} APs in view · Last scan ${new Date(data.scanned_at_ms).toLocaleTimeString()}`);
+    const measured = data.available.filter(point => point.rssi_dbm !== null).length;
+    const available = `${measured} APs with current RSSI · ${data.available.length} in recent results`;
+    const summary = data.error ? `${data.error} · ${available}` : (data.scanned_at_ms === null ?
+      'Waiting for the first scan…' : `${available} · Last scan ${new Date(data.scanned_at_ms).toLocaleTimeString()}`);
     status.textContent = data.demo ? `Demo mode · ${summary}` : summary;
     readings.replaceChildren(...[0, 1].map(index => {
       const point = data.selected[index];

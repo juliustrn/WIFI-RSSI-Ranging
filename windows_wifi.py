@@ -12,11 +12,17 @@ import uuid
 class AccessPoint:
     ssid: str
     bssid: str
-    rssi_dbm: int
+    rssi_dbm: int | None
 
 
 class Ssid(c.Structure):
     _fields_ = [("length", w.ULONG), ("data", c.c_ubyte * 32)]
+
+
+class ConnectionAttributes(c.Structure):
+    # Prefix through the BSSID in WLAN_CONNECTION_ATTRIBUTES.
+    _fields_ = [("state", c.c_int), ("mode", c.c_int), ("profile", w.WCHAR * 256),
+                ("ssid", Ssid), ("bss_type", c.c_int), ("mac", c.c_ubyte * 6)]
 
 
 class RateSet(c.Structure):
@@ -58,6 +64,10 @@ SCAN_COMPLETE = 7
 SCAN_FAILED = 8
 INFRASTRUCTURE = 1
 FILETIME_EPOCH = 116444736000000000
+CURRENT_CONNECTION = 7
+CONNECTED_RSSI = 0x10000102
+CONNECTED = 1
+MAX_SAMPLE_AGE_SECONDS = 30
 
 
 def checked(code, operation):
@@ -80,6 +90,8 @@ def bind_api():
         "WlanScan": (w.DWORD, [w.HANDLE, c.c_void_p, c.c_void_p, c.c_void_p, c.c_void_p]),
         "WlanGetNetworkBssList": (w.DWORD, [w.HANDLE, c.c_void_p, c.c_void_p, c.c_int, w.BOOL,
                                             c.c_void_p, c.POINTER(c.c_void_p)]),
+        "WlanQueryInterface": (w.DWORD, [w.HANDLE, c.c_void_p, c.c_int, c.c_void_p,
+                                        c.POINTER(w.DWORD), c.POINTER(c.c_void_p), c.c_void_p]),
         "WlanFreeMemory": (None, [c.c_void_p]),
     }
     for name, (result, args) in signatures.items():
@@ -100,6 +112,40 @@ def interfaces(api, handle):
         api.WlanFreeMemory(pointer)
 
 
+def access_point(ssid, mac, rssi):
+    raw_name = bytes(ssid.data[:ssid.length])
+    name = raw_name.decode("utf-8", errors="replace")
+    name = "".join(char if char.isprintable() else "\ufffd" for char in name)
+    if not raw_name.strip(b"\x00"):
+        name = "Hidden SSID"
+    return AccessPoint(name, bytes(mac).hex(":"), rssi if rssi is not None and -127 <= rssi < 0 else None)
+
+
+def query_interface(api, handle, guid, opcode, result_type):
+    size, pointer = w.DWORD(), c.c_void_p()
+    if api.WlanQueryInterface(handle, guid, opcode, None, c.byref(size), c.byref(pointer), None):
+        return None
+    try:
+        if pointer.value and size.value >= c.sizeof(result_type):
+            return result_type.from_buffer_copy(c.string_at(pointer, c.sizeof(result_type)))
+        return None
+    finally:
+        api.WlanFreeMemory(pointer)
+
+
+def connected_ap(api, handle, guid):
+    connection = query_interface(api, handle, guid, CURRENT_CONNECTION, ConnectionAttributes)
+    if connection is None or connection.state != CONNECTED or connection.bss_type != INFRASTRUCTURE:
+        return None
+    signal = query_interface(api, handle, guid, CONNECTED_RSSI, w.LONG)
+    if signal is not None:
+        # The adapter could roam to another BSSID while we query its RSSI.
+        confirmed = query_interface(api, handle, guid, CURRENT_CONNECTION, ConnectionAttributes)
+        if confirmed is None or confirmed.state != CONNECTED or bytes(confirmed.mac) != bytes(connection.mac):
+            return None
+    return access_point(connection.ssid, connection.mac, signal.value if signal is not None else None)
+
+
 def read_bss(api, handle, guid):
     pointer = c.c_void_p()
     checked(api.WlanGetNetworkBssList(handle, guid, None, INFRASTRUCTURE, False, None,
@@ -110,19 +156,13 @@ def read_bss(api, handle, guid):
         if offset + header.count * c.sizeof(BssEntry) > header.size:
             raise OSError("Windows returned an incomplete AP measurement list.")
         entries = (BssEntry * header.count).from_address(pointer.value + offset)
-        cutoff = FILETIME_EPOCH + time.time_ns() // 100 - 15 * 10_000_000
+        cutoff = FILETIME_EPOCH + time.time_ns() // 100 - MAX_SAMPLE_AGE_SECONDS * 10_000_000
         points = []
         for entry in entries:
-            if entry.bss_type != INFRASTRUCTURE or not -127 <= entry.rssi < 0:
+            if entry.bss_type != INFRASTRUCTURE:
                 continue
-            if entry.host_timestamp and entry.host_timestamp < cutoff:
-                continue
-            raw_name = bytes(entry.ssid.data[:entry.ssid.length])
-            name = raw_name.decode("utf-8", errors="replace")
-            name = "".join(char if char.isprintable() else "\ufffd" for char in name)
-            if not raw_name.strip(b"\x00"):
-                name = "Hidden SSID"
-            points.append(AccessPoint(name, bytes(entry.mac).hex(":"), entry.rssi))
+            stale = 0 < entry.host_timestamp < cutoff
+            points.append(access_point(entry.ssid, entry.mac, None if stale else entry.rssi))
         return points
     finally:
         api.WlanFreeMemory(pointer)
@@ -152,6 +192,7 @@ def scan():
         checked(api.WlanRegisterNotification(handle, ACM, False, notify, None, None, None),
                 "Registering for Wi-Fi scan completion")
         points = {}
+        connections = []
         errors = []
         for adapter, description in adapters:
             guid = (c.c_ubyte * 16).from_buffer_copy(adapter)
@@ -162,13 +203,22 @@ def scan():
                 finished.wait(4)
                 if scan_code == SCAN_FAILED:
                     raise OSError("Wi-Fi scan failed. Check that Wi-Fi and the adapter radio are on.")
-                for point in read_bss(api, handle, guid):
-                    existing = points.get(point.bssid)
-                    if existing is None or point.rssi_dbm > existing.rssi_dbm:
-                        points[point.bssid] = point
+                observed = read_bss(api, handle, guid)
             except OSError as error:
                 errors.append(f"{description or uuid.UUID(bytes_le=adapter)}: {error}")
-        if errors and len(errors) == len(adapters):
+                observed = []
+            connected = connected_ap(api, handle, guid)
+            if connected is not None:
+                connections.append(connected)
+            for point in observed:
+                existing = points.get(point.bssid)
+                if existing is None or (point.rssi_dbm is not None and
+                        (existing.rssi_dbm is None or point.rssi_dbm > existing.rssi_dbm)):
+                    points[point.bssid] = point
+        for point in connections:
+            if point.rssi_dbm is not None or point.bssid not in points:
+                points[point.bssid] = point
+        if not points and len(errors) == len(adapters):
             raise OSError("; ".join(errors))
         return list(points.values())
     finally:

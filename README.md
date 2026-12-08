@@ -30,6 +30,8 @@ If the scanner reports access denied, open **Settings → Privacy & security →
 3. Enter the laptop address in the app, for example `192.168.1.20:8765`, and tap **Connect**. For the Android Studio emulator, use `10.0.2.2:8765`. The app remembers the address.
 4. Select a different pair on the laptop. The phone polls once per second while the app is visible. New RSSI measurements normally arrive every five seconds. A missing AP stays selected and shows unavailable measurements until it returns or you replace it.
 
+If a scan misses some APs, APs from recent scans remain selectable for one minute. **Waiting for RSSI** means you can select that AP now and its distance will appear when Windows reports a usable measurement. Windows can also supply RSSI directly for the AP currently connected to the laptop, even when a background scan misses it.
+
 The app uses local HTTP for the demonstration. Devices that can reach the laptop's port can read the selected AP measurements. Change the selection from the laptop's loopback dashboard.
 
 ## Distance model and calibration

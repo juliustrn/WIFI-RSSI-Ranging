@@ -14,6 +14,9 @@ import windows_wifi
 from windows_wifi import AccessPoint
 
 
+KEEP_AP_SECONDS = 60
+
+
 class RangingState:
     def __init__(self, reference_dbm, exponent, demo):
         self.reference_dbm = reference_dbm
@@ -21,16 +24,22 @@ class RangingState:
         self.demo = demo
         self.lock = threading.Lock()
         self.visible = {}
+        self.recent = {}
         self.selected = ()
         self.scanned_at_ms = None
         self.error = None
 
     def record_scan(self, access_points):
-        ordered = sorted(access_points, key=lambda point: (-point.rssi_dbm, point.bssid))
+        now = time.monotonic()
+        measured = sorted((point for point in access_points if point.rssi_dbm is not None),
+                          key=lambda point: (-point.rssi_dbm, point.bssid))
         with self.lock:
-            self.visible = {point.bssid: point for point in ordered}
-            if not self.selected and len(ordered) >= 2:
-                self.selected = tuple(ordered[:2])
+            self.visible = {point.bssid: point for point in access_points}
+            self.recent = {bssid: seen for bssid, seen in self.recent.items()
+                           if now - seen[1] < KEEP_AP_SECONDS}
+            self.recent.update({point.bssid: (point, now) for point in access_points})
+            if not self.selected and len(measured) >= 2:
+                self.selected = tuple(measured[:2])
             self.scanned_at_ms = time.time_ns() // 1_000_000
             self.error = None
 
@@ -44,10 +53,14 @@ class RangingState:
             raise ValueError("Select two different access points.")
         with self.lock:
             # A missing current selection can stay in its slot while the other slot changes.
-            known = {point.bssid: point for point in self.selected} | self.visible
+            known = {point.bssid: point for point in self.selected} | self.recent_choices() | self.visible
             if first not in known or second not in known:
-                raise ValueError("An access point disappeared. Refresh the selection and try again.")
+                raise ValueError("An access point is no longer in the recent list. Choose another AP.")
             self.selected = (known[first], known[second])
+
+    def recent_choices(self):
+        cutoff = time.monotonic() - KEEP_AP_SECONDS
+        return {bssid: point for bssid, (point, seen_at) in self.recent.items() if seen_at > cutoff}
 
     def snapshot(self, include_inventory=False):
         with self.lock:
@@ -56,7 +69,7 @@ class RangingState:
                 current = self.visible.get(previous.bssid)
                 point = {"ssid": (current or previous).ssid, "bssid": previous.bssid,
                          "rssi_dbm": None, "distance_m": None}
-                if current is not None:
+                if current is not None and current.rssi_dbm is not None:
                     point["rssi_dbm"] = current.rssi_dbm
                     point["distance_m"] = 10 ** ((self.reference_dbm - current.rssi_dbm)
                                                   / (10 * self.exponent))
@@ -64,7 +77,12 @@ class RangingState:
             result = {"selected": selected, "scanned_at_ms": self.scanned_at_ms,
                       "error": self.error, "demo": self.demo}
             if include_inventory:
-                result["available"] = [asdict(point) for point in self.visible.values()]
+                result["available"] = []
+                for bssid, point in (self.recent_choices() | self.visible).items():
+                    entry = asdict(point)
+                    if bssid not in self.visible:
+                        entry["rssi_dbm"] = None
+                    result["available"].append(entry)
             return result
 
 
